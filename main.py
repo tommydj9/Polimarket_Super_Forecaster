@@ -42,6 +42,14 @@ MAIN_MODEL = "llama3.2"     # the estimators
 # is actually lower than the market's. Trust is earned, not assumed.
 PRIOR_TRUST = 0.45
 
+LENSES_RESULT = {
+    'Outside View': "",
+    'Inside View': "",
+    'Decomposition Lens': "",
+    'Arguments': "",
+    'Judge': ""
+}
+
 
 # --------------------------------------------------------------------------
 # Math helpers. Probabilities are combined in log-odds (logit) space, which is
@@ -148,7 +156,7 @@ def classify_domain(title, criteria):
     )
     try:
         out = ollama.generate(
-            model=ROUTER_MODEL, prompt=prompt, options={"temperature": 0.0}
+            model=ROUTER_MODEL, prompt=prompt, options={"temperature": 0.2}
         )["response"].strip().upper()
         return out if out in DOMAIN_HINTS else "GENERAL"
     except Exception:
@@ -175,11 +183,12 @@ LENSES = [
     )
 ]
 
-def _parse_prob(content): 
+def _parse_prob(content): ## Pull a probability out of the model's output, which should be JSON but might not be.
     """Robustly pull a probability in [0,1] out of (ideally JSON) model output."""
     p = None
     try:
         p = float(json.loads(content).get("probability"))
+        print(content)
     except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
         m = re.search(r"(\d{1,3}(?:\.\d+)?)", content or "")
         if m:
@@ -211,6 +220,7 @@ def _ask_probability(domain_hint, lens_instruction, contract, research_text): ##
         format="json",                      # force JSON out of the local model
         options={"temperature": 0},
     )
+
     return _parse_prob(resp["message"]["content"])
 
 def judge_argument(argument_text, contract, domain_hint, estimates):
@@ -248,6 +258,8 @@ def forecast_contract(contract, domain_hint, research_text, trust=PRIOR_TRUST, v
     for name, instruction in LENSES:
         try:
             p = _ask_probability(domain_hint, instruction, contract, research_text)
+            LENSES_RESULT[name] = p
+        
         except Exception as e:
             p = None
             if verbose: print(f"   [{name}] failed: {e}")
@@ -260,6 +272,8 @@ def forecast_contract(contract, domain_hint, research_text, trust=PRIOR_TRUST, v
     # 2. bull + bear ARGUMENTS (text, not votes)
     try:
         arguments = create_argument(contract, domain_hint, research_text)
+        LENSES_RESULT['Arguments'] = arguments
+        
     except Exception:
         arguments = ""
 
@@ -268,6 +282,7 @@ def forecast_contract(contract, domain_hint, research_text, trust=PRIOR_TRUST, v
     if estimates:
         try:
             judge_prob = judge_argument(arguments, contract, domain_hint, estimates)
+            LENSES_RESULT['Judge'] = judge_prob
         except Exception as e:
             if verbose: print(f"   [JUDGE] failed: {e}")
 
@@ -333,6 +348,23 @@ def run_live(market_url, top_n=1):
         print(f"    EDGE   : {result['edge'] * 100:+5.1f} pts  ({direction})")
 
 
+def resume_forecasts(reasoning):
+    """" 
+    Resume all the resoning and the forecasting points of view made by the agents.
+    Creates a pdf well-detailed with all the reasoning and the final forecast of each agent.
+    
+    """
+
+    reasoning = json.dumps(LENSES_RESULT)
+
+    response = ollama.chat(
+        model=MAIN_MODEL,
+        messages=[{"role": "system", "content": "You are a careful, well-educated Harvard professor, and you are asked to resume all the reasoning and the forecasting points of view made by the agents. You will create a pdf well-detailed with all the reasoning and the final forecast of each agent, allowing everybody to understand all the point of view, soft spots, and the final forecast of each agent."},
+                  {"role": "user", "content": reasoning}],
+        options={"temperature": 0.5},
+    )
+    return response["message"]["content"]
+
 def compute_error_dispersion(items):
     """Measure how much the model's errors vary across contracts. Higher is more
     confidence-worthy, because it means the model is actually learning something
@@ -397,6 +429,9 @@ def backtest(items, trust=PRIOR_TRUST, use_research=False): ## Actually iundestr
 if __name__ == "__main__":
     # 1) Live forecast on the top contract of an event.
     run_live("https://polymarket.com/event/spacex-ipo-closing-market-cap-above", top_n=1)
+    resume = resume_forecasts()
+    print("\n\n--- RESUME OF THE FORECASTS ---\n")
+    print(resume)
 
     # 2) Backtest. Fill this with RESOLVED markets and their forecast-time prices.
     resolved = [
